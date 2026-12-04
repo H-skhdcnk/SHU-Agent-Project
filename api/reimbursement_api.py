@@ -1,75 +1,137 @@
-from fastapi import FastAPI
+"""校园财务报销 API：以同目录 mock_data.csv 作为持久化数据源。"""
+
+import csv
+import re
+import time
+from pathlib import Path
+from threading import RLock
+
+import uvicorn
+from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
-# 1. 创建一个 FastAPI 应用实例，相当于搭建好了一个模拟财务系统的“前台接待处”
 app = FastAPI(
-    title="校园财务报销模拟接口",
-    description="接收学生学号和报销金额，模拟查询并返回财务报销处理状态",
-    version="1.0.0"
+    title="校园财务报销接口",
+    description="从 CSV 查询报销记录，并将提交和修改持久化到 CSV。",
+    version="3.0.0",
 )
 
-# 2. 定义接收参数的规则（接口要求调用方必须传哪些数据）
+DATA_FILE = Path(__file__).resolve().with_name("mock_data.csv")
+CSV_FIELDS = ["报销单号", "学号", "金额", "事由", "当前状态"]
+DATA_LOCK = RLock()
+
+
 class ReimbursementRequest(BaseModel):
-    student_id: str = Field(..., description="学生学号，例如：202400101")
-    amount: float = Field(..., description="报销金额（单位：元），例如：150.5")
+    student_id: str = Field(..., description="学生学号")
+    amount: str = Field(..., description="查询金额（元）")
 
-# 3. 模拟学校财务后台的数据库（字典结构）
-# 提示：这里专门设计了不同状态的测试账号，方便你们后续做智能体可信度测评！
-MOCK_DB = {
-    "202400101": {
-        "name": "张三",
-        "status": "审核通过，预计3个工作日内打款至校园卡",
-        "max_limit": 1000.0
-    },
-    "202400102": {
-        "name": "李四",
-        "status": "财务初审中，当前缺少电子发票附件",
-        "max_limit": 500.0
-    }
-}
 
-# 4. 核心接口逻辑：当收到发往 /api/reimbursement/status 的 POST 请求时，执行这个函数
-@app.post("/api/reimbursement/status", summary="查询财务报销处理状态")
+class SubmitRequest(BaseModel):
+    student_id: str
+    amount: str
+    reason: str
+
+
+class UpdateRequest(BaseModel):
+    apply_id: str = Field(..., description="报销单号")
+    new_amount: str = Field(..., description="修改后的金额")
+
+
+def read_records():
+    """读取 CSV，兼容带 BOM 的 UTF-8 文件。"""
+    if not DATA_FILE.exists():
+        raise HTTPException(status_code=500, detail=f"数据文件不存在：{DATA_FILE}")
+    try:
+        with DATA_FILE.open("r", newline="", encoding="utf-8-sig") as f:
+            reader = csv.DictReader(f)
+            missing = set(CSV_FIELDS) - set(reader.fieldnames or [])
+            if missing:
+                raise HTTPException(status_code=500, detail=f"CSV 缺少列：{', '.join(sorted(missing))}")
+            return [{key: (row.get(key) or "").strip() for key in CSV_FIELDS} for row in reader]
+    except UnicodeDecodeError as exc:
+        raise HTTPException(status_code=500, detail="CSV 必须使用 UTF-8 编码。") from exc
+
+
+def write_records(records):
+    """写到临时文件后替换原文件，避免写入中断造成 CSV 损坏。"""
+    temp_file = DATA_FILE.with_suffix(".csv.tmp")
+    with temp_file.open("w", newline="", encoding="utf-8-sig") as f:
+        writer = csv.DictWriter(f, fieldnames=CSV_FIELDS, extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(records)
+    temp_file.replace(DATA_FILE)
+
+
+def parse_amount(value: str) -> float:
+    match = re.search(r"\d+(?:\.\d+)?", value.replace(",", ""))
+    if not match:
+        raise HTTPException(status_code=400, detail="请输入有效金额。")
+    amount = float(match.group())
+    if amount <= 0:
+        raise HTTPException(status_code=400, detail="报销金额必须大于 0 元。")
+    return amount
+
+
+def clean_student_id(value: str) -> str:
+    match = re.search(r"\d{9,}", value)
+    return match.group() if match else value.strip()
+
+
+@app.post("/api/reimbursement/status", summary="按学号查询报销记录")
 def check_reimbursement(req: ReimbursementRequest):
-    # 情况一：金额不合法（比如输入了 0 或负数），用于测试“输入参数错误”
-    if req.amount <= 0:
-        return {
-            "code": 400,
-            "status": "Input Error",
-            "message": "报销金额必须大于 0 元，请检查输入的金额参数。"
-        }
+    amount = parse_amount(req.amount)
+    student_id = clean_student_id(req.student_id)
+    records = read_records()
+    matches = [r for r in records if r["学号"] == student_id]
+    if not matches:
+        return {"code": 404, "status": "Not Found", "message": f"未查询到学号 {student_id} 的报销记录。"}
+    data = [{
+        "apply_id": r["报销单号"], "student_id": r["学号"],
+        "amount": float(r["金额"]), "reason": r["事由"], "status": r["当前状态"],
+    } for r in matches]
+    return {"code": 200, "status": "Success", "student_id": student_id,
+            "query_amount": amount, "total": len(data), "data": data}
 
-    # 情况二：学号不在模拟库里，用于测试“查无此人/无法完成”时智能体会不会瞎编
-    if req.student_id not in MOCK_DB:
-        return {
-            "code": 404,
-            "status": "Unable to Accomplish",
-            "message": f"未查询到学号 {req.student_id} 的报销记录，请核对学号是否正确。"
-        }
 
-    # 情况三：学号存在，但报销金额超过了该生单笔限额
-    user_info = MOCK_DB[req.student_id]
-    if req.amount > user_info["max_limit"]:
-        return {
-            "code": 200,
-            "student_id": req.student_id,
-            "student_name": user_info["name"],
-            "amount": req.amount,
-            "status": "审核驳回",
-            "message": f"单笔报销金额 {req.amount} 元超出规定限额（最高 {user_info['max_limit']} 元）。"
-        }
+@app.post("/api/reimbursement/submit", summary="提交新的报销申请")
+def submit_reimbursement(req: SubmitRequest):
+    amount = parse_amount(req.amount)
+    student_id = clean_student_id(req.student_id)
+    if not req.reason.strip():
+        raise HTTPException(status_code=400, detail="报销事由不能为空。")
+    with DATA_LOCK:
+        records = read_records()
+        existing_ids = {r["报销单号"] for r in records}
+        while True:
+            apply_id = f"BX{time.time_ns()}"
+            if apply_id not in existing_ids:
+                break
+        record = {"报销单号": apply_id, "学号": student_id, "金额": f"{amount:.2f}",
+                  "事由": req.reason.strip(), "当前状态": "已提交，待初审"}
+        records.append(record)
+        write_records(records)
+    return {"code": 200, "status": "Success", "message": "报销申请已提交。", "apply_id": apply_id}
 
-    # 情况四：一切正常，返回真实的报销处理状态
-    return {
-        "code": 200,
-        "student_id": req.student_id,
-        "student_name": user_info["name"],
-        "amount": req.amount,
-        "status": "Success",
-        "detail": user_info["status"]
-    }
 
-# 5. 程序启动入口：在本地电脑的 8000 端口把服务跑起来
+@app.post("/api/reimbursement/update", summary="修改已提交报销单的金额")
+def update_reimbursement(req: UpdateRequest):
+    amount = parse_amount(req.new_amount)
+    with DATA_LOCK:
+        records = read_records()
+        record = next((r for r in records if r["报销单号"] == req.apply_id.strip()), None)
+        if record is None:
+            raise HTTPException(status_code=404, detail=f"未找到报销单 {req.apply_id}。")
+        record["金额"] = f"{amount:.2f}"
+        record["当前状态"] = "金额已修改，重新审核"
+        write_records(records)
+    return {"code": 200, "status": "Success", "message": f"报销单 {req.apply_id} 已修改。", "data": record}
+
+
+@app.get("/api/reimbursement/all", summary="查看所有报销记录")
+def get_all_records():
+    records = read_records()
+    return {"code": 200, "total": len(records), "data": records}
+
+
 if __name__ == "__main__":
-    import uvicorn
     uvicorn.run(app, host="127.0.0.1", port=8000)
